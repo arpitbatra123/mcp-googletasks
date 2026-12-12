@@ -17,14 +17,16 @@ This MCP server provides the following functionality:
 - `delete-tasklist` - Delete a task list
 
 ### Task Management
-- `list-tasks` - List all tasks in a task list, including paginated results
+- `list-tasks` - List all tasks in a task list, including paginated results, parent task IDs and sibling positions
 - `get-task` - Get details about a specific task
-- `create-task` - Create a new task
+- `create-task` - Create a new task or subtask, optionally after a sibling
 - `update-task` - Update an existing task
 - `delete-task` - Delete a task
 - `complete-task` - Mark a task as completed
 - `move-task` - Move a task (reorder, change parent, or move across task lists)
 - `clear-completed-tasks` - Clear all completed tasks from a list
+
+The `list-tasks` and `get-task` results expose each task’s `parent` ID (omitted by Google for top-level tasks) and `position` string (compare lexicographically among siblings). For `create-task` and `move-task`, supply `parent` to place a task under an existing task and `previous` to place it after an existing sibling. Omit `parent` for top-level placement and omit `previous` to place it first. `position` is read-only in the Google Tasks API.
 
 ## Setup Instructions
 
