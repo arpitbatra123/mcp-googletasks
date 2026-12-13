@@ -131,7 +131,7 @@ When you first use the Google Tasks MCP server:
 
 ## Requirements
 
-- Node.js 20+ (see `package.json` engines)
+- Node.js 22+ (see `package.json` engines)
 - An MCP-compatible client
 - Google Cloud Project with Tasks API enabled
 
