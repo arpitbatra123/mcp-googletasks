@@ -859,7 +859,7 @@ server.registerTool(
   "list-tasks",
   {
     title: "List Tasks",
-    description: "List all tasks in a task list",
+    description: "List all tasks in a task list, including parent task IDs and sibling positions",
     inputSchema: listTasksSchema,
   },
   async (args: z.infer<typeof listTasksSchema>) => {
@@ -902,6 +902,8 @@ server.registerTool(
         due: task.due,
         notes: task.notes,
         completed: task.completed,
+        parent: task.parent,
+        position: task.position,
       }));
 
       return {
@@ -988,12 +990,14 @@ const createTaskSchema = z.object({
   title: TaskTitleSchema.describe("Title of the task"),
   notes: TaskNotesSchema.describe("Notes for the task"),
   due: Rfc3339DateSchema.describe("Due date in RFC 3339 format (e.g., 2025-03-19T12:00:00Z)"),
+  parent: TaskIdSchema.optional().describe("Parent task ID; omit to create a top-level task"),
+  previous: TaskIdSchema.optional().describe("Previous sibling task ID under the same parent (or at the top level); omit to insert first"),
 });
 server.registerTool(
   "create-task",
   {
     title: "Create Task",
-    description: "Create a new task in a task list",
+    description: "Create a new task in a task list, optionally as a subtask or after a sibling",
     inputSchema: createTaskSchema,
   },
   async (args: z.infer<typeof createTaskSchema>) => {
@@ -1026,6 +1030,8 @@ server.registerTool(
 
       const response = await tasks.tasks.insert({
         tasklist: args.tasklist,
+        parent: args.parent,
+        previous: args.previous,
         requestBody,
       });
 
@@ -1274,10 +1280,10 @@ server.registerTool(
 const moveTaskSchema = z.object({
   tasklist: TaskListIdSchema.describe("Current task list ID"),
   task: TaskIdSchema.describe("Task ID to move"),
-  parent: TaskIdSchema.optional().describe("Optional new parent task ID (must be in the destination list if destinationTasklist is specified)"),
+  parent: TaskIdSchema.optional().describe("New parent task ID; omit to move to the top level (must be in the destination list if destinationTasklist is specified)"),
   previous: TaskIdSchema
     .optional()
-    .describe("Optional previous sibling task ID (must be in the destination list if destinationTasklist is specified)"),
+    .describe("Previous sibling task ID under the target parent; omit to move to the first position (must be in the destination list if destinationTasklist is specified)"),
   destinationTasklist: TaskListIdSchema
     .optional()
     .describe("Optional destination task list ID. If set, the task is moved from `tasklist` to this list while preserving its task ID. Omit to reposition within the current list. Note: recurring tasks cannot be moved between lists (Google Tasks API limitation)."),
