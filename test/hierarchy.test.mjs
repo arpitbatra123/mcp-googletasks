@@ -1,38 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { startServer } from "./server.mjs";
 
 test("task hierarchy over the actual MCP stdio entry point", async () => {
-  const home = await mkdtemp(join(tmpdir(), "google-tasks-mcp-test-"));
-  const dir = join(home, ".config", "google-tasks-mcp");
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "credentials.json"), JSON.stringify({
-    access_token: "synthetic-test-token",
-    expiry_date: Date.now() + 60 * 60 * 1000,
-  }));
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: ["--import", new URL("./mock-google.mjs", import.meta.url).href,
-      fileURLToPath(new URL("../build/index.js", import.meta.url))],
-    env: { HOME: home, USERPROFILE: home, GOOGLE_CLIENT_ID: "synthetic-client-id",
-      GOOGLE_CLIENT_SECRET: "synthetic-secret", GOOGLE_REFRESH_TOKEN: "" },
-    cwd: home,
-  });
-  const client = new Client({ name: "hierarchy-test", version: "1.0.0" });
+  const { call, close } = await startServer({ mocks: ["./mock-google.mjs"] });
   try {
-    await client.connect(transport);
-    const call = async (name, args) => {
-      const result = await client.callTool({ name, arguments: args });
-      assert.notEqual(result.isError, true, JSON.stringify(result));
-      assert.equal(result.content[0].type, "text");
-      const text = result.content[0].text;
-      return JSON.parse(text.includes("\n\n") ? text.slice(text.indexOf("\n\n") + 2) : text);
-    };
     const tasks = await call("list-tasks", { tasklist: "list" });
     assert.deepEqual(tasks.map(({ id, parent, position }) => ({ id, parent, position })), [
       { id: "root", parent: undefined, position: "0001" },
@@ -58,7 +30,6 @@ test("task hierarchy over the actual MCP stdio entry point", async () => {
     assert.equal(unparented.parent, undefined);
     assert.equal(unparented.position, "0000");
   } finally {
-    await client.close();
-    await rm(home, { recursive: true, force: true, maxRetries: 5 });
+    await close();
   }
 });

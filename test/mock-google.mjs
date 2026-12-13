@@ -3,7 +3,28 @@ import { google } from "googleapis";
 
 const root = { id: "root", title: "Root", status: "needsAction", position: "0001" };
 const child = { id: "child", title: "Child", status: "needsAction", parent: "root", position: "0002" };
+
+// What update-task and complete-task should send, keyed by task ID. Only the
+// changed fields: a full-body update would overwrite edits made elsewhere.
+const expectedPatches = {
+  rename: (body) => assert.deepEqual(body, { title: "Renamed" }),
+  reopen: (body) => assert.deepEqual(body, { status: "needsAction", completed: null }),
+  cleardue: (body) => assert.deepEqual(body, { due: null }),
+  done: (body) => {
+    assert.deepEqual(Object.keys(body).sort(), ["completed", "status"]);
+    assert.equal(body.status, "completed");
+    assert.ok(!Number.isNaN(Date.parse(body.completed)));
+  },
+};
+
 google.tasks = () => ({
+  tasklists: {
+    patch: async ({ tasklist, requestBody }) => {
+      assert.equal(tasklist, "list");
+      assert.deepEqual(requestBody, { title: "Renamed list" });
+      return { data: { id: "list", title: requestBody.title } };
+    },
+  },
   tasks: {
     list: async ({ tasklist, pageToken }) => {
       assert.equal(tasklist, "list");
@@ -38,6 +59,12 @@ google.tasks = () => ({
         assert.equal(previous, undefined);
       }
       return { data: { ...child, parent, position: previous ? "0003" : "0000" } };
+    },
+    patch: async ({ tasklist, task, requestBody }) => {
+      assert.equal(tasklist, "list");
+      assert.ok(task in expectedPatches, `unexpected patch of ${task}`);
+      expectedPatches[task](requestBody);
+      return { data: { id: task, ...requestBody } };
     },
   },
 });

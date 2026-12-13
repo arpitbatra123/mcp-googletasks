@@ -120,9 +120,12 @@ When you first use the Google Tasks MCP server:
 
 1. Use the `authenticate` tool to get an authorization URL
 2. Visit the URL in your browser and sign in with your Google account
-3. After authorizing, you'll receive a code on the browser page
-4. Use the `set-auth-code` tool with this code to complete authentication
-5. You can now use all other tools to interact with Google Tasks
+3. After you approve access, the page confirms you're connected
+4. You can now use all other tools to interact with Google Tasks
+
+If the confirmation page can't load (for example, the server runs on another machine than your browser), copy the `code` value from the browser's address bar and pass it to the `set-auth-code` tool.
+
+The sign-in uses a `state` check and PKCE, and the temporary callback server only listens on the redirect URI's host.
 
 **Note:** Your authentication tokens (including refresh tokens) are automatically saved to disk at `~/.config/google-tasks-mcp/credentials.json` with restricted permissions (600). This means:
 - **You only need to authenticate once** - credentials persist across server restarts
