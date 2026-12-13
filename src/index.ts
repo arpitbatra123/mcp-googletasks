@@ -4,11 +4,10 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { google } from "googleapis";
 import type { tasks_v1 } from "googleapis";
-import { OAuth2Client } from "google-auth-library";
+import { CodeChallengeMethod, OAuth2Client } from "google-auth-library";
 import * as http from "http";
-import * as net from "net";
 import dotenv from "dotenv";
-import url from "url";
+import { randomBytes } from "crypto";
 import { promises as fs } from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -211,29 +210,9 @@ function escapeHtml(unsafe: string): string {
     .replace(/'/g, "&#039;");
 }
 
-// Port availability check
-function isPortAvailable(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const server = net.createServer();
-    server.listen(port, () => {
-      server.once('close', () => resolve(true));
-      server.close();
-    });
-    server.on('error', () => resolve(false));
-  });
-}
-
-async function findAvailablePort(startPort: number, maxAttempts = 10): Promise<number> {
-  for (let i = 0; i < maxAttempts; i++) {
-    const port = startPort + i;
-    if (await isPortAvailable(port)) {
-      return port;
-    }
-  }
-  throw new Error(`No available port found in range ${startPort}-${startPort + maxAttempts}`);
-}
-
 // Token refresh logic
+let refreshInFlight: Promise<void> | null = null;
+
 async function ensureValidToken(): Promise<void> {
   if (!credentials) {
     throw new Error('Not authenticated');
@@ -244,26 +223,32 @@ async function ensureValidToken(): Promise<void> {
   const expiryBuffer = 5 * 60 * 1000; // 5 minutes
 
   if (credentials.expiry_date && credentials.expiry_date <= now + expiryBuffer) {
-    if (!credentials.refresh_token) {
-      throw new Error('Token expired and no refresh token available');
-    }
-
-    // Refresh the token
-    oauth2Client.setCredentials({
-      refresh_token: credentials.refresh_token,
+    // Concurrent tool calls share one refresh instead of each starting their own.
+    refreshInFlight ??= refreshCredentials().finally(() => {
+      refreshInFlight = null;
     });
-
-    const { credentials: newCredentials } = await oauth2Client.refreshAccessToken();
-    credentials = {
-      ...newCredentials,
-      refresh_token: credentials.refresh_token, // Preserve refresh token
-    } as StoredCredentials;
-
-    oauth2Client.setCredentials(credentials);
-    
-    // Save refreshed credentials to disk
-    await saveCredentials(credentials);
+    await refreshInFlight;
   }
+}
+
+async function refreshCredentials(): Promise<void> {
+  const refreshToken = credentials?.refresh_token;
+  if (!refreshToken) {
+    throw new Error('Token expired and no refresh token available');
+  }
+
+  oauth2Client.setCredentials({ refresh_token: refreshToken });
+
+  const { credentials: newCredentials } = await oauth2Client.refreshAccessToken();
+  credentials = {
+    ...newCredentials,
+    refresh_token: refreshToken, // Preserve refresh token
+  } as StoredCredentials;
+
+  oauth2Client.setCredentials(credentials);
+
+  // Save refreshed credentials to disk
+  await saveCredentials(credentials);
 }
 
 // Current port in use (dynamic)
@@ -352,6 +337,36 @@ const Rfc3339DateSchema = z.string()
   )
   .optional();
 
+// The sign-in started by 'authenticate': its state and PKCE verifier.
+// Cleared once a code has been exchanged.
+let pendingAuth: { state: string; codeVerifier: string } | null = null;
+
+function closeAuthServer() {
+  if (authServer) {
+    try {
+      authServer.close();
+    } catch (error) {
+      console.error('Error closing auth server:', error);
+    }
+    authServer = null;
+  }
+}
+
+// Exchange an authorization code for tokens and save them.
+async function completeAuth(code: string): Promise<void> {
+  if (!pendingAuth) {
+    throw new Error("No sign-in in progress. Run the 'authenticate' tool first.");
+  }
+  const { tokens } = await oauth2Client.getToken({
+    code,
+    codeVerifier: pendingAuth.codeVerifier,
+  });
+  pendingAuth = null;
+  oauth2Client.setCredentials(tokens);
+  credentials = tokens as StoredCredentials;
+  await saveCredentials(credentials);
+}
+
 // Authentication tool
 server.registerTool(
   "authenticate",
@@ -362,67 +377,60 @@ server.registerTool(
   },
   async () => {
     // Make sure any previous server is closed
-    if (authServer) {
-      try {
-        authServer.close();
-      } catch (error) {
-        console.error('Error closing existing auth server:', error);
-      }
-      authServer = null;
-    }
+    closeAuthServer();
 
-    // Determine port from redirect URI
+    // Determine host and port from redirect URI
     const redirectUrl = new URL(REDIRECT_URI);
     const defaultPort = redirectUrl.port ? parseInt(redirectUrl.port, 10) : REDIRECT_PORT;
-    
+    // Listen only on the redirect host, not every interface. URL keeps IPv6
+    // brackets; listen() wants them bare.
+    const listenHost = redirectUrl.hostname.replace(/^\[(.*)\]$/, '$1');
+
     // Use the configured redirect URI port (no dynamic port changes to avoid OAuth mismatch)
-    // If port is in use, it will error when trying to listen, which is acceptable
     currentRedirectPort = defaultPort;
+
+    // state ties the callback to this sign-in; PKCE ties the code to this server.
+    const { codeVerifier, codeChallenge } = await oauth2Client.generateCodeVerifierAsync();
+    const state = randomBytes(32).toString('hex');
+    pendingAuth = { state, codeVerifier };
 
     // Create the temporary HTTP server for OAuth callback
     authServer = http.createServer(async (req, res) => {
+      const sendPage = (status: number, title: string, message: string) => {
+        res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<h1>${title}</h1>\n<p>${message}</p>\n`);
+      };
+
+      const reqUrl = new URL(req.url || '/', REDIRECT_URI);
+      if (reqUrl.pathname !== redirectUrl.pathname) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+
+      if (!pendingAuth || reqUrl.searchParams.get('state') !== pendingAuth.state) {
+        sendPage(400, 'Authentication Failed',
+          "This sign-in link is stale or wasn't started by this server. Run the authenticate tool again.");
+        return;
+      }
+
+      const code = reqUrl.searchParams.get('code');
+      if (!code) {
+        const reason = reqUrl.searchParams.get('error') || 'no authorization code received';
+        sendPage(400, 'Authentication Failed',
+          `Google returned: ${escapeHtml(reason)}. Run the authenticate tool again.`);
+        return;
+      }
+
       try {
-        // Parse the URL to get the authorization code
-        const queryParams = url.parse(req.url || '', true).query;
-        const code = queryParams.code;
-        
-        if (code && typeof code === 'string') {
-          console.error('✅ Authorization code received');
-          
-          // Send success response with the code (sanitized)
-          res.writeHead(200, { 'Content-Type': 'text/html' });
-          res.end(`
-            <h1>Authorization Code Received</h1>
-            <p>Please copy this code and use it with the 'set-auth-code' tool in Claude:</p>
-            <div style="padding: 10px; background-color: #f0f0f0; border: 1px solid #ccc; margin: 20px 0;">
-              <code>${escapeHtml(code)}</code>
-            </div>
-            <p>You can close this window after copying the code.</p>
-          `);
-          
-          // Close the server after a short delay
-          setTimeout(() => {
-            if (authServer) {
-              authServer.close();
-              authServer = null;
-            }
-          }, 60000); // Keep the server alive for 1 minute
-        } else {
-          res.writeHead(400, { 'Content-Type': 'text/html' });
-          res.end(`
-            <h1>Authentication Failed</h1>
-            <p>No authorization code received.</p>
-            <p>Please try again.</p>
-          `);
-        }
+        await completeAuth(code);
+        console.error('✅ Authenticated with Google Tasks');
+        sendPage(200, 'Authenticated', 'Google Tasks is connected. You can close this window.');
+        closeAuthServer();
       } catch (error) {
         console.error('Error during authentication:', error);
-        res.writeHead(500, { 'Content-Type': 'text/html' });
-        const errorMessage = error instanceof Error ? escapeHtml(error.message) : escapeHtml(String(error));
-        res.end(`
-          <h1>Authentication Error</h1>
-          <p>${errorMessage}</p>
-        `);
+        const errorMessage = escapeHtml(error instanceof Error ? error.message : String(error));
+        sendPage(500, 'Authentication Error', errorMessage);
       }
     });
 
@@ -436,7 +444,7 @@ server.registerTool(
     try {
       await new Promise<void>((resolve, reject) => {
         srv.once('error', reject);
-        srv.listen(currentRedirectPort, () => {
+        srv.listen(currentRedirectPort, listenHost, () => {
           srv.off('error', reject);
           srv.on('error', (e) => console.error('OAuth callback server error:', e));
           resolve();
@@ -444,6 +452,7 @@ server.registerTool(
       });
     } catch (e: any) {
       authServer = null;
+      pendingAuth = null;
       try { srv.close(); } catch {}
       const detail =
         e?.code === 'EADDRINUSE'
@@ -454,7 +463,7 @@ server.registerTool(
       console.error(detail);
       return { isError: true, content: [{ type: "text" as const, text: detail }] };
     }
-    console.error(`Temporary authentication server running at http://localhost:${currentRedirectPort}/`);
+    console.error(`Temporary authentication server running at ${redirectUrl.origin}/`);
     console.error('Waiting for authentication...');
 
     // Generate the auth URL using the configured OAuth client (with matching redirect URI)
@@ -462,51 +471,48 @@ server.registerTool(
       access_type: 'offline',
       scope: SCOPES,
       // Force approval prompt to always get a refresh token
-      prompt: 'consent'
+      prompt: 'consent',
+      state,
+      code_challenge_method: CodeChallengeMethod.S256,
+      code_challenge: codeChallenge,
     });
 
     return {
       content: [
         {
           type: "text",
-          text: `Please visit this URL to authenticate with Google Tasks:\n\n${authUrl}\n\nAfter authenticating, you'll receive a code. Use the 'set-auth-code' tool with that code.`,
+          text:
+            `Please visit this URL to authenticate with Google Tasks:\n\n${authUrl}\n\n` +
+            `Once you approve access, the page confirms the connection and you're done. ` +
+            `If the page can't load (for example, the server runs on another machine), copy the ` +
+            `'code' value from the browser's address bar and pass it to the 'set-auth-code' tool.`,
         },
       ],
     };
   }
 );
 
-// Set authentication code tool
+// Set authentication code tool: fallback for when the callback page can't be reached
 server.registerTool(
   "set-auth-code",
   {
     title: "Set Authentication Code",
-    description: "Set the authentication code received from Google OAuth flow",
+    description: "Finish signing in with the code from the OAuth redirect URL. Only needed if the callback page couldn't load.",
     inputSchema: z.object({
-      code: z.string().min(1, "Code cannot be empty").describe("The authentication code received from Google"),
+      code: z.string().min(1, "Code cannot be empty").describe("The 'code' value from the OAuth redirect URL"),
     }),
   },
   async ({ code }: { code: string }) => {
+    if (!pendingAuth && isAuthenticated()) {
+      return {
+        content: [{ type: "text", text: "Already authenticated. You can use the Google Tasks tools." }],
+      };
+    }
+
     try {
-      const { tokens } = await oauth2Client.getToken(code);
-      oauth2Client.setCredentials(tokens);
-      
-      // Store tokens in memory with proper typing
-      credentials = tokens as StoredCredentials;
-      
-      // Save credentials to disk for persistence
-      await saveCredentials(credentials);
-      
-      // Close auth server if it's still running
-      if (authServer) {
-        try {
-          authServer.close();
-        } catch (error) {
-          console.error('Error closing auth server:', error);
-        }
-        authServer = null;
-      }
-      
+      await completeAuth(code);
+      closeAuthServer();
+
       return {
         content: [
           {
@@ -741,21 +747,9 @@ server.registerTool(
 
     try {
       await ensureValidToken();
-      
-      // Fetch current task list to preserve all fields (required fields like id, etag, etc.)
-      const currentTaskList = await tasks.tasklists.get({
+      const response = await tasks.tasklists.patch({
         tasklist: args.tasklist,
-      });
-
-      // Prepare the update request, preserving existing fields
-      const requestBody = {
-        ...currentTaskList.data,
-        title: args.title,
-      };
-
-      const response = await tasks.tasklists.update({
-        tasklist: args.tasklist,
-        requestBody,
+        requestBody: { title: args.title },
       });
 
       return {
@@ -1072,7 +1066,9 @@ const updateTaskSchema = z.object({
     .enum(["needsAction", "completed"])
     .optional()
     .describe("Status of the task"),
-  due: Rfc3339DateSchema.describe("Due date in RFC 3339 format (e.g., 2025-03-19T12:00:00Z)"),
+  due: Rfc3339DateSchema
+    .nullable()
+    .describe("Due date in RFC 3339 format (e.g., 2025-03-19T12:00:00Z); pass null to clear it"),
 });
 server.registerTool(
   "update-task",
@@ -1096,26 +1092,20 @@ server.registerTool(
 
     try {
       await ensureValidToken();
-      
-      // Fetch current task to preserve all fields (required fields like id, etag, etc.)
-      // Note: Google Tasks API update method accepts partial updates, but we fetch first
-      // to ensure we preserve fields like id, etag, and position that aren't in the update schema
-      const currentTask = await tasks.tasks.get({
-        tasklist: args.tasklist,
-        task: args.task,
-      });
 
-      // Prepare the update request, preserving existing fields
-      const requestBody = {
-        ...currentTask.data,
-      };
-
+      // Patch only the fields the caller set, so edits made elsewhere since the
+      // last read aren't overwritten.
+      const requestBody: tasks_v1.Schema$Task = {};
       if (args.title !== undefined) requestBody.title = args.title;
       if (args.notes !== undefined) requestBody.notes = args.notes;
-      if (args.status !== undefined) requestBody.status = args.status;
       if (args.due !== undefined) requestBody.due = args.due;
+      if (args.status !== undefined) {
+        requestBody.status = args.status;
+        // Reopening a task needs the completion date cleared too.
+        if (args.status === "needsAction") requestBody.completed = null;
+      }
 
-      const response = await tasks.tasks.update({
+      const response = await tasks.tasks.patch({
         tasklist: args.tasklist,
         task: args.task,
         requestBody,
@@ -1230,23 +1220,13 @@ server.registerTool(
 
     try {
       await ensureValidToken();
-      // Get the current task
-      const currentTask = await tasks.tasks.get({
+      const response = await tasks.tasks.patch({
         tasklist: args.tasklist,
         task: args.task,
-      });
-
-      // Update the status to completed
-      const requestBody = {
-        ...currentTask.data,
-        status: "completed",
-        completed: new Date().toISOString(),
-      };
-
-      const response = await tasks.tasks.update({
-        tasklist: args.tasklist,
-        task: args.task,
-        requestBody,
+        requestBody: {
+          status: "completed",
+          completed: new Date().toISOString(),
+        },
       });
 
       return {
